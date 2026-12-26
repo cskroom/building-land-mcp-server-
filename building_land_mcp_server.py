@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import os
 import re
+import xml.etree.ElementTree as ET
 from typing import Any, Dict, List, Optional
 from urllib.parse import unquote
 
@@ -40,6 +41,30 @@ BLD_HUB_BASE_URL = "https://apis.data.go.kr/1613000/BldRgstHubService"
 STAN_REGIN_URL = "https://apis.data.go.kr/1741000/StanReginCd/getStanReginCdList"
 VWORLD_NED_BASE_URL = "https://api.vworld.kr/ned/data"
 
+RTMS_BASE_URL = "https://apis.data.go.kr/1613000"
+RTMS_ENDPOINTS = {
+    "land": (
+        f"{RTMS_BASE_URL}/RTMSDataSvcLandTrade/getRTMSDataSvcLandTrade",
+        "국토교통부_토지 매매 실거래가 자료 (https://www.data.go.kr/data/15126466/openapi.do)",
+    ),
+    "detached": (
+        f"{RTMS_BASE_URL}/RTMSDataSvcSHTrade/getRTMSDataSvcSHTrade",
+        "국토교통부_단독/다가구 매매 실거래가 자료 (https://www.data.go.kr/data/15126465/openapi.do)",
+    ),
+    "apt": (
+        f"{RTMS_BASE_URL}/RTMSDataSvcAptTrade/getRTMSDataSvcAptTrade",
+        "국토교통부_아파트 매매 실거래가 자료 (https://www.data.go.kr/data/15126469/openapi.do)",
+    ),
+    "villa": (
+        f"{RTMS_BASE_URL}/RTMSDataSvcRHTrade/getRTMSDataSvcRHTrade",
+        "국토교통부_연립다세대 매매 실거래가 자료 (https://www.data.go.kr/data/15126467/openapi.do)",
+    ),
+    "commercial": (
+        f"{RTMS_BASE_URL}/RTMSDataSvcNrgTrade/getRTMSDataSvcNrgTrade",
+        "국토교통부_상업업무용 부동산 매매 실거래가 자료 (https://www.data.go.kr/data/15126463/openapi.do)",
+    ),
+}
+
 BLD_OPERATIONS = {
     "title": ("getBrTitleInfo", "표제부"),
     "recap": ("getBrRecapTitleInfo", "총괄표제부"),
@@ -53,7 +78,7 @@ mcp = FastMCP(
     name="Building Land MCP",
     instructions=(
         "국토교통부 건축HUB 건축물대장(표제부·층별개요·지역지구구역), 행정안전부 법정동코드, "
-        "브이월드 토지이용계획·토지특성(용도지역·지구·구역, 지목, 면적, 도로접면)을 실시간 조회합니다. "
+        "브이월드 토지이용계획·토지특성(용도지역·지구·구역, 지목, 면적, 도로접면, 개별공시지가)과 국토교통부 부동산 실거래가(토지·단독/다가구·아파트·연립다세대·상업업무용 매매)를 실시간 조회합니다. "
         "지번 주소만 알고 있으면 lookup_building_by_address 또는 search_legal_dong_code로 법정동코드와 19자리 PNU를 먼저 확보하세요."
     ),
 )
@@ -498,6 +523,136 @@ async def get_land_characteristics(
         "pnu": pnu_clean,
         "total_count": int(container.get("totalCount", len(compact)) or len(compact)),
         "items": compact,
+    }
+
+
+
+def _parse_rtms_xml(text: str) -> Dict[str, Any]:
+    root = ET.fromstring(text.encode("utf-8"))
+    code_el = root.find(".//header/resultCode")
+    msg_el = root.find(".//header/resultMsg")
+    code = (code_el.text or "").strip() if code_el is not None else ""
+    msg = (msg_el.text or "").strip() if msg_el is not None else ""
+    if code and code not in {"00", "000", "0000", "0"}:
+        raise RuntimeError(f"실거래가 API 오류 [{code}]: {msg}")
+
+    total_el = root.find(".//body/totalCount")
+    total_count = int((total_el.text or "0").strip()) if total_el is not None and (total_el.text or "").strip().isdigit() else 0
+
+    rows: List[Dict[str, str]] = []
+    for item_el in root.findall(".//body/items/item"):
+        row: Dict[str, str] = {}
+        for child in item_el:
+            val = " ".join((child.text or "").split()).strip()
+            if val:
+                row[child.tag] = val
+        if row:
+            rows.append(row)
+    return {"total_count": total_count or len(rows), "items": rows}
+
+
+@mcp.tool()
+async def get_real_estate_transactions(
+    property_type: str = "land",
+    lawd_cd: str = "48310",
+    deal_ymd: str = "",
+    dong_keyword: str = "",
+    page_no: int = 1,
+    num_of_rows: int = 100,
+) -> Dict[str, Any]:
+    """국토교통부 부동산 매매 실거래가(토지·단독/다가구·아파트·연립다세대·상업업무용)를 조회합니다.
+
+    Args:
+        property_type: 유형 선택
+            - 'land': 토지 매매 실거래가
+            - 'detached': 단독/다가구 매매 실거래가
+            - 'apt': 아파트 매매 실거래가
+            - 'villa': 연립다세대 매매 실거래가
+            - 'commercial': 상업업무용 부동산 매매 실거래가
+        lawd_cd: 5자리 시군구 법정동코드 (예: 거제시='48310') 또는 지역명(예: '경남 거제시' 입력 시 자동 변환)
+        deal_ymd: 거래연월 6자리 YYYYMM (예: '202611')
+        dong_keyword: 읍·면·동 이름 필터 (예: '남부면', '아주동', 비우면 시군구 전체)
+        page_no: 페이지 번호 (기본 1)
+        num_of_rows: 페이지당 결과 수 (기본 100, 최대 1000)
+    """
+    ptype = property_type.strip().lower()
+    if ptype not in RTMS_ENDPOINTS:
+        raise ValueError(f"property_type은 {list(RTMS_ENDPOINTS.keys())} 중 하나여야 합니다.")
+
+    ym = re.sub(r"\D", "", deal_ymd)
+    if len(ym) != 6:
+        raise ValueError("deal_ymd는 6자리 연월(YYYYMM, 예: '202611')이어야 합니다.")
+
+    # 지역명이 들어온 경우 법정동코드 앞 5자리 자동 변환
+    resolved_lawd = re.sub(r"\D", "", lawd_cd)
+    if len(resolved_lawd) < 5:
+        dong_res = await search_legal_dong_code(keyword=lawd_cd.strip(), num_of_rows=10)
+        if not dong_res.get("items"):
+            raise ValueError(f"'{lawd_cd}'의 5자리 시군구 법정동코드를 찾을 수 없습니다. (예: 거제시='48310')")
+        resolved_lawd = str(dong_res["items"][0]["sigungu_cd"])
+    else:
+        resolved_lawd = resolved_lawd[:5]
+
+    url, service_desc = RTMS_ENDPOINTS[ptype]
+    params = {
+        "serviceKey": _get_data_go_kr_key(),
+        "LAWD_CD": resolved_lawd,
+        "DEAL_YMD": ym,
+        "pageNo": max(1, int(page_no)),
+        "numOfRows": max(1, min(int(num_of_rows), 1000)),
+        "type": "json",
+    }
+
+    async with httpx.AsyncClient(timeout=DEFAULT_TIMEOUT, follow_redirects=True) as client:
+        resp = await client.get(url, params=params)
+        resp.raise_for_status()
+        text = resp.text.strip()
+
+    xml_err = _parse_xml_error(text)
+    if xml_err:
+        raise RuntimeError(f"{xml_err} (필요 서비스: {service_desc})")
+
+    if text.startswith("{"):
+        payload = resp.json()
+        body = payload.get("response", {}).get("body", {})
+        header = payload.get("response", {}).get("header", {})
+        code = str(header.get("resultCode", "00")).strip()
+        if code and code not in {"00", "000", "0000", "0"}:
+            raise RuntimeError(f"실거래가 API 오류 [{code}]: {header.get('resultMsg', '')} ({service_desc})")
+        total_count = int(body.get("totalCount", 0) or 0)
+        raw_items = body.get("items", {})
+        if isinstance(raw_items, dict):
+            items = raw_items.get("item", [])
+        elif isinstance(raw_items, list):
+            items = raw_items
+        else:
+            items = []
+        if isinstance(items, dict):
+            items = [items]
+    elif text.startswith("<"):
+        parsed = _parse_rtms_xml(text)
+        total_count = parsed["total_count"]
+        items = parsed["items"]
+    else:
+        raise RuntimeError(f"실거래가 API 응답 파싱 불가: {text[:200]}")
+
+    kw = dong_keyword.strip().lower()
+    if kw:
+        items = [
+            row for row in items
+            if any(kw in str(v).lower() for v in row.values() if v is not None)
+        ]
+
+    return {
+        "service": service_desc,
+        "property_type": ptype,
+        "lawd_cd": resolved_lawd,
+        "deal_ymd": ym,
+        "dong_keyword": dong_keyword or None,
+        "matched_count": len(items),
+        "total_count": total_count,
+        "page_no": max(1, int(page_no)),
+        "items": items,
     }
 
 
